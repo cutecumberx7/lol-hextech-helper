@@ -1,0 +1,92 @@
+[
+  {
+    "id": "spell_crit_core",
+    "name": "法术暴击毁灭流",
+    "description": "珠光护手/易损配合暴击类或高法强海克斯，技能暴击伤害直接质变",
+    "required_tags": ["技能暴击"],
+    "required_augment_names": ["珠光护手", "易损", "关键暴击", "暴击律动", "升级：无尽之刃", "沃格勒特的巫师帽"],
+    "bonus_score": 11.5,
+    "archetype": "法术暴击流",
+    "is_fun": true
+  },
+  {
+    "id": "infinite_haste_loop",
+    "name": "无限火力机关枪",
+    "description": "尤里卡/循环往复/面包系列/溢流叠加超高技能急速，把大乱斗玩成无限火力",
+    "required_tags": ["无限急速"],
+    "required_augment_names": ["尤里卡", "无限循环往复", "循环往复", "面包和黄油", "面包和果酱", "面包和奶酪", "溢流", "由心及物"],
+    "bonus_score": 10.0,
+    "archetype": "无限急速流",
+    "is_fun": true
+  },
+  {
+    "id": "onhit_machinegun",
+    "name": "攻速特效电风扇",
+    "description": "双刀流/踢踏舞/秘术冲拳/台风互相叠加，普攻频率和技能刷新拉满",
+    "required_tags": ["攻击特效"],
+    "required_augment_names": ["双刀流", "踢踏舞", "秘术冲拳", "台风", "虚幻武器", "战争交响乐", "灵巧", "唯快不破"],
+    "bonus_score": 10.5,
+    "archetype": "攻速特效流",
+    "is_fun": true
+  },
+  {
+    "id": "burn_dot_torture",
+    "name": "全图灼烧折磨流",
+    "description": "炼狱导管配合魔法飞弹/火上浇油/易损，碰一下直接持续掉血+减CD",
+    "required_tags": ["灼烧DOT"],
+    "required_augment_names": ["炼狱导管", "魔法飞弹", "火上浇油", "易损", "虚幻武器", "炼狱龙魂"],
+    "bonus_score": 10.0,
+    "archetype": "持续灼烧流",
+    "is_fun": true
+  },
+  {
+    "id": "giant_heartsteel_tank",
+    "name": "一万血巨型Boss流",
+    "description": "歌利亚巨人/钢化你心/坦克引擎/尖端发明家叠加海量生命与体型，又肉又有伤害",
+    "required_tags": ["坦度血量"],
+    "required_augment_names": ["歌利亚巨人", "钢化你心", "坦克引擎", "尖端发明家", "巨像的勇气", "重量级打击手", "泰坦的坚决", "升级：献祭"],
+    "bonus_score": 10.5,
+    "archetype": "巨型血牛流",
+    "is_fun": true
+  },
+  {
+    "id": "long_range_sniper",
+    "name": "超视距狙击流",
+    "description": "瞄准镜系列叠射程配老练狙神/神射法师，在屏幕外白嫖输出",
+    "required_tags": ["机动射程"],
+    "required_augment_names": ["最万用的瞄准镜", "更万用的瞄准镜", "万用瞄准镜", "老练狙神", "神射法师", "踢踏舞"],
+    "bonus_score": 9.5,
+    "archetype": "超视距拉扯流",
+    "is_fun": true
+  },
+  {
+    "id": "ultimate_spam",
+    "name": "双重大招团战核弹",
+    "description": "终极刷新/终极唤醒配合你摸不到，进场连放两次大招且无敌保命",
+    "required_tags": ["大招质变"],
+    "required_augment_names": ["终极刷新", "终极唤醒", "你摸不到", "终极不可阻挡", "全凭身法"],
+    "bonus_score": 9.5,
+    "archetype": "大招核爆流",
+    "is_fun": true
+  },
+  {
+    "id": "heal_shield_immortal",
+    "name": "永动奶盾不死流",
+    "description": "风语者/喂呜喂呜/全心为你配合死亡之环，一边奶队友一边炸对面",
+    "required_tags": ["护盾治疗"],
+    "required_augment_names": ["风语者的祝福", "喂呜喂呜", "全心为你", "死亡之环", "会心治疗", "强力护盾", "急救用具", "神圣干预"],
+    "bonus_score": 9.5,
+    "archetype": "永动奶盾流",
+    "is_fun": true
+  },
+  {
+    "id": "snowball_flash_chaos",
+    "name": "雪球闪现花式进场",
+    "description": "史上最大雪球/神圣雪球配闪现向前/俯冲轰炸，节目效果拉满的开团刺客",
+    "required_tags": ["机动射程", "爆发斩杀"],
+    "required_augment_names": ["史上最大雪球", "神圣雪球", "闪现向前", "闪闪现现", "俯冲轰炸", "小丑学院", "利刃华尔兹"],
+    "bonus_score": 8.5,
+    "archetype": "雪球整活突进流",
+    "is_fun": true
+  }
+]

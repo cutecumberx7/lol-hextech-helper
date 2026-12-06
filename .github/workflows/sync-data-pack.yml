@@ -1,0 +1,42 @@
+name: Daily Hextech Data Pack Sync
+
+on:
+  schedule:
+    # 每天北京时间 04:00 (UTC 20:00) 自动检查并热更新数据包
+    - cron: "0 20 * * *"
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  sync:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Python 3.11
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+
+      - name: Install package
+        run: pip install -e .
+
+      - name: Sync official metadata & CN stats
+        run: lol-helper-sync
+
+      - name: Publish updated data_pack if changed
+        run: |
+          mkdir -p data_pack
+          cp data_cache/*.json data_pack/
+          git config user.name "github-actions[bot]"
+          git config user.email "github-actions[bot]@users.noreply.github.com"
+          if git status --porcelain data_pack/ | grep -q .; then
+            git add data_pack/
+            git commit -m "chore(data): auto-sync hextech aram data pack"
+            git push
+          else
+            echo "No data changes detected."
+          fi

@@ -1,0 +1,46 @@
+[project]
+name = "lol-hextech-helper"
+version = "0.1.0"
+description = "《英雄联盟》双模式实时助手：经典模式预留 + 海克斯大乱斗（ARAM: Mayhem）实时分析、协同打分与选后动态推演"
+readme = "README.md"
+requires-python = ">=3.11"
+dependencies = [
+    "fastapi>=0.115.0",
+    "uvicorn[standard]>=0.32.0",
+    "httpx>=0.28.0",
+    "pydantic>=2.10.0",
+    "websockets>=14.0",
+    "rapidfuzz>=3.10.0",
+    "python-multipart>=0.0.12",
+]
+
+[project.optional-dependencies]
+dev = [
+    "pytest>=8.3.0",
+]
+vision = [
+    "mss>=10.0.0",
+    "opencv-python-headless>=4.10.0",
+    "rapidocr-onnxruntime>=1.2.0",
+    "psutil>=6.1.0",
+]
+overlay = [
+    "PySide6>=6.8.0",
+]
+
+[project.scripts]
+lol-helper = "lol_helper.main:cli"
+lol-helper-sync = "lol_helper.data.updater:cli_sync"
+lol-helper-overlay = "lol_helper.overlay.window:cli_overlay"
+lol-helper-desktop = "lol_helper.desktop_app:cli_desktop"
+
+[build-system]
+requires = ["hatchling"]
+build-backend = "hatchling.build"
+
+[tool.hatch.build.targets.wheel]
+packages = ["src/lol_helper"]
+
+[tool.pytest.ini_options]
+pythonpath = ["src"]
+testpaths = ["tests"]
