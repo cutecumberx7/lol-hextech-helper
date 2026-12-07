@@ -271,3 +271,34 @@ def test_embedded_web_server_in_background_thread_without_stdout() -> None:
         thread.join(timeout=3.0)
     finally:
         sys.stdout, sys.stderr = old_out, old_err
+
+
+def test_plan_caching_and_screen_click_classification() -> None:
+    from lol_helper.modes.hextech_aram.vision.pipeline import AugmentVisionPipeline
+
+    repo = _loaded_repo()
+    plugin = HextechAramPlugin(repo)
+    snap = LiveGameSnapshot(
+        phase=GamePhase.IN_PROGRESS,
+        mode=GameModeType.HEXTECH_ARAM,
+        champion_id="103",
+        champion_name="九尾妖狐",
+        owned_item_ids=["2503"],
+    )
+    res1 = plugin.on_snapshot(snap)
+    res2 = plugin.on_snapshot(snap)
+    # 相同状态二次轮询直接命中缓存，plan_version 不递增
+    assert res1["plan_version"] == res2["plan_version"]
+
+    # 选完海克斯后，plan_version 递增触发 UI 刷新
+    snap.selected_augment_ids.append("1048")
+    res3 = plugin.on_snapshot(snap)
+    assert res3["plan_version"] == res2["plan_version"] + 1
+
+    # 验证 2K (2560x1440) 下左/中/右卡片与刷新按钮点击区域准确命中
+    vision = AugmentVisionPipeline(plugin.engine)
+    assert vision.classify_screen_click(int(0.309 * 2560), int(0.45 * 1440), 2560, 1440) == ("pick", 0)
+    assert vision.classify_screen_click(int(0.500 * 2560), int(0.45 * 1440), 2560, 1440) == ("pick", 1)
+    assert vision.classify_screen_click(int(0.691 * 2560), int(0.45 * 1440), 2560, 1440) == ("pick", 2)
+    assert vision.classify_screen_click(int(0.500 * 2560), int(0.705 * 1440), 2560, 1440) == ("reroll", 1)
+    assert vision.classify_screen_click(100, 100, 2560, 1440) is None

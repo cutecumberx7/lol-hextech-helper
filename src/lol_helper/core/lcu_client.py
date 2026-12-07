@@ -217,7 +217,16 @@ class LcuClient:
     def __init__(self, config: AppConfig) -> None:
         self.config = config
         self._creds: LcuCredentials | None = None
+        self._http: httpx.Client | None = None
         self.last_status: str = "尚未探测到英雄联盟客户端"
+
+    def _reset_http(self) -> None:
+        if self._http is not None:
+            try:
+                self._http.close()
+            except Exception:
+                pass
+            self._http = None
 
     @property
     def connected(self) -> bool:
@@ -251,19 +260,21 @@ class LcuClient:
             return None
         assert self._creds is not None
         try:
-            with httpx.Client(
-                base_url=self._creds.base_url,
-                headers={"Authorization": self._creds.auth_header},
-                verify=False,
-                trust_env=False,
-                timeout=2.0,
-            ) as client:
-                resp = client.get(path)
-                if resp.status_code == 200:
-                    return resp.json()
-                return None
+            if self._http is None:
+                self._http = httpx.Client(
+                    base_url=self._creds.base_url,
+                    headers={"Authorization": self._creds.auth_header},
+                    verify=False,
+                    trust_env=False,
+                    timeout=2.0,
+                )
+            resp = self._http.get(path)
+            if resp.status_code == 200:
+                return resp.json()
+            return None
         except Exception:
             self._creds = None
+            self._reset_http()
             return None
 
     def get_current_summoner(self) -> dict[str, Any] | None:

@@ -26,19 +26,18 @@ class LiveClientReader:
     def __init__(self, config: AppConfig) -> None:
         self.config = config
         self.last_status: str = "等待进入游戏对局 (2999)"
+        self._http = httpx.Client(verify=False, trust_env=False, timeout=1.2)
 
     def fetch_raw(self) -> dict[str, Any] | None:
         try:
-            with httpx.Client(verify=False, trust_env=False, timeout=1.2) as client:
-                resp = client.get(self.config.live_client_url)
-                if resp.status_code == 200:
-                    data = resp.json()
-                    if isinstance(data, dict):
-                        self.last_status = "已连接局内 2999 实时数据"
-                        return data
-                elif resp.status_code == 404:
-                    # 加载界面或刚进房间时 2999 返回 404 属于正常现象，静默回退到 LCU
-                    self.last_status = "对局加载中 (2999 尚未就绪，自动使用 LCU 数据)"
+            resp = self._http.get(self.config.live_client_url)
+            if resp.status_code == 200:
+                data = resp.json()
+                if isinstance(data, dict):
+                    self.last_status = "已连接局内 2999 实时数据"
+                    return data
+            elif resp.status_code == 404:
+                self.last_status = "对局加载中 (2999 尚未就绪，自动使用 LCU 数据)"
         except Exception:
             self.last_status = "未在局内对局中 (2999 未开启)"
         return None

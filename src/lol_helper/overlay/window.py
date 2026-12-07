@@ -4,7 +4,7 @@ import ctypes
 import logging
 import sys
 import threading
-import traceback
+import time
 import webbrowser
 from pathlib import Path
 from typing import Any, Callable
@@ -23,23 +23,47 @@ if sys.platform == "win32":
 logger = logging.getLogger(__name__)
 
 WM_HOTKEY = 0x0312
+MOD_ALT = 0x0001
+MOD_NOREPEAT = 0x4000
 VK_F8 = 0x77
 VK_F9 = 0x78
+VK_LBUTTON = 0x01
+SM_CXSCREEN = 0
+SM_CYSCREEN = 1
 HOTKEY_TOGGLE_ID = 1001
 HOTKEY_SCAN_ID = 1002
 
 
 def _register_win_hotkeys(hwnd: int) -> bool:
+    """注册 Alt+F8 / Alt+F9 组合热键（绝不与 LOL 原生单键 F8/F9 冲突，防误触展开）。"""
     if sys.platform != "win32":
         return False
     try:
         user32 = ctypes.windll.user32
-        ok1 = bool(user32.RegisterHotKey(hwnd, HOTKEY_TOGGLE_ID, 0, VK_F8))
-        ok2 = bool(user32.RegisterHotKey(hwnd, HOTKEY_SCAN_ID, 0, VK_F9))
+        mods = MOD_ALT | MOD_NOREPEAT
+        ok1 = bool(user32.RegisterHotKey(hwnd, HOTKEY_TOGGLE_ID, mods, VK_F8))
+        ok2 = bool(user32.RegisterHotKey(hwnd, HOTKEY_SCAN_ID, mods, VK_F9))
         return ok1 or ok2
     except Exception as exc:
         logger.warning("注册热键失败: %s", exc)
         return False
+
+
+def _get_win_cursor_and_lbutton() -> tuple[int, int, int, int, bool] | None:
+    """只读 Windows 鼠标坐标与左键状态（无全局钩子、无内存读取，仅在三选一弹窗期间运行）。"""
+    if sys.platform != "win32":
+        return None
+    try:
+        user32 = ctypes.windll.user32
+        pt = ctypes.wintypes.POINT()
+        if not user32.GetCursorPos(ctypes.byref(pt)):
+            return None
+        pressed = bool(user32.GetAsyncKeyState(VK_LBUTTON) & 0x8000)
+        sw = int(user32.GetSystemMetrics(SM_CXSCREEN))
+        sh = int(user32.GetSystemMetrics(SM_CYSCREEN))
+        return int(pt.x), int(pt.y), sw, sh, pressed
+    except Exception:
+        return None
 
 
 def _unregister_win_hotkeys(hwnd: int) -> None:
@@ -133,6 +157,8 @@ def launch_overlay_gui(
         live_updated = Signal(dict)
         scan_finished = Signal(dict)
         status_message = Signal(str)
+        auto_picked = Signal(str, int)
+        auto_reroll_rescan = Signal()
 
     class CombatOverlayWindow(QWidget):
         def __init__(self) -> None:
@@ -141,6 +167,10 @@ def launch_overlay_gui(
             self.bridge.live_updated.connect(self._on_live_payload)
             self.bridge.scan_finished.connect(self._on_scan_result)
             self.bridge.status_message.connect(self._set_status_hint)
+            self.bridge.auto_picked.connect(self._on_auto_picked)
+            self.bridge.auto_reroll_rescan.connect(
+                lambda: self.trigger_screen_scan(manual=True)
+            )
 
             self.collapsed = False
             self.auto_scan_enabled = False
@@ -152,7 +182,13 @@ def launch_overlay_gui(
             self._expanded_size = QSize(430, 650)
             self._polling = False
             self._scanning = False
+            self._verifying_pick = False
+            self._was_lbutton_down = False
             self._last_auto_offer_sig = ""
+            self._last_rendered_plan_version = -1
+            self._last_rendered_idle_msg = ""
+            self._last_rendered_offer_sig = ""
+            self._active_offer_cards: list[dict[str, Any]] = []
             self._last_plan: dict[str, Any] | None = None
             self._pixmap_cache: dict[str, QPixmap] = {}
 
@@ -172,15 +208,20 @@ def launch_overlay_gui(
             self._setup_tray()
             _register_win_hotkeys(int(self.winId()))
 
-            # 1.8 秒后台异步轮询客户端状态（绝不阻塞界面线程）
+            # 性能优化：3.5 秒异步轮询 + 状态版本脏检查（无变化时 0 重绘，局内零卡顿）
             self.poll_timer = QTimer(self)
             self.poll_timer.timeout.connect(self.request_live_poll)
-            self.poll_timer.start(1800)
+            self.poll_timer.start(3500)
 
-            # 1.5 秒门控自动识卡定时器（开启“自动识卡”后，仅在局内检测底部蓝色按钮）
+            # 2.0 秒超轻量 40KB 门控检测（仅在开启「自动识卡」且处于局内时运行）
             self.auto_scan_timer = QTimer(self)
             self.auto_scan_timer.timeout.connect(self._tick_auto_scan)
-            self.auto_scan_timer.start(1500)
+            self.auto_scan_timer.start(2000)
+
+            # 60ms 选卡落点监听（平时完全关闭 0% CPU，仅在三选一评估面板展示这几秒启动！）
+            self.pick_watch_timer = QTimer(self)
+            self.pick_watch_timer.setInterval(60)
+            self.pick_watch_timer.timeout.connect(self._tick_pick_watch)
 
             self.request_live_poll()
 
@@ -274,16 +315,17 @@ def launch_overlay_gui(
             self.champ_icon_lbl.setFixedSize(26, 26)
             self.title_lbl = QLabel("⚡ 海克斯助手 · 等待进入对局")
             self.title_lbl.setStyleSheet("color: #f0d799; font-size: 13px; font-weight: bold;")
-            self.scan_btn = QPushButton("📷 识卡 F9")
+            self.scan_btn = QPushButton("📷 识卡 Alt+F9")
             self.scan_btn.setObjectName("primaryBtn")
+            self.scan_btn.setToolTip("截取海克斯三选一标题极速识别（快捷键 Alt+F9）")
             self.scan_btn.clicked.connect(lambda: self.trigger_screen_scan(manual=True))
             self.toggle_btn = QPushButton("收起")
-            self.toggle_btn.setToolTip("折叠成极简横条 / 展开（快捷键 F8）")
+            self.toggle_btn.setToolTip("折叠成极简胶囊 / 展开（快捷键 Alt+F8）")
             self.toggle_btn.clicked.connect(self.toggle_collapse)
             self.min_btn = QPushButton("—")
             self.min_btn.setObjectName("winCtrlBtn")
             self.min_btn.setFixedSize(26, 24)
-            self.min_btn.setToolTip("最小化到右下角托盘（按 F8 或点托盘图标可恢复）")
+            self.min_btn.setToolTip("最小化到右下角托盘（按 Alt+F8 或点托盘图标可恢复）")
             self.min_btn.clicked.connect(self.minimize_to_tray)
             self.quit_btn = QPushButton("✕")
             self.quit_btn.setObjectName("quitBtn")
@@ -321,7 +363,7 @@ def launch_overlay_gui(
             tools.addStretch()
             body_lay.addLayout(tools)
 
-            self.status_lbl = QLabel("提示：游戏设为无边框 · F9 极速识卡 · 右下角托盘可随时找回")
+            self.status_lbl = QLabel("热键：Alt+F8 收起/展开 · Alt+F9 识卡 · 游戏内点卡自动录入无需手动确认")
             self.status_lbl.setStyleSheet("color: #8ea0bd; font-size: 11px;")
             self.status_lbl.setWordWrap(True)
             body_lay.addWidget(self.status_lbl)
@@ -463,9 +505,9 @@ def launch_overlay_gui(
             self.tray = QSystemTrayIcon(make_tray_icon(), self)
             self.tray.setToolTip("LOL 海克斯大乱斗实时助手（点击显示/隐藏悬浮窗）")
             menu = QMenu()
-            act_show = QAction("显示 / 置顶悬浮窗 (F8)", self)
+            act_show = QAction("显示 / 置顶悬浮窗 (Alt+F8)", self)
             act_show.triggered.connect(self.restore_and_raise)
-            act_scan = QAction("立即识别三选一 (F9)", self)
+            act_scan = QAction("立即识别三选一 (Alt+F9)", self)
             act_scan.triggered.connect(lambda: self.trigger_screen_scan(manual=True))
             act_web = QAction("打开完整网页界面", self)
             act_web.triggered.connect(lambda: webbrowser.open(web_url))
@@ -508,7 +550,7 @@ def launch_overlay_gui(
             self.hide()
             self.tray.showMessage(
                 "海克斯助手已最小化到托盘",
-                "点击右下角青色「H」托盘图标或按 F8 可随时恢复悬浮窗。",
+                "点击右下角青色「H」托盘图标或按 Alt+F8 可随时恢复悬浮窗。",
                 QSystemTrayIcon.MessageIcon.Information,
                 2000,
             )
@@ -539,12 +581,15 @@ def launch_overlay_gui(
                 self.collapsed = True
                 self.scroll.setVisible(False)
                 self.footer_bar.setVisible(False)
+                # 收起为极简防误触胶囊，隐藏识卡按钮防止打团顺手点到
+                self.scan_btn.setVisible(False)
                 self.toggle_btn.setText("展开")
-                self.setMinimumSize(280, 48)
-                self.setMaximumSize(560, 56)
-                self.resize(330, 50)
+                self.setMinimumSize(210, 42)
+                self.setMaximumSize(320, 46)
+                self.resize(235, 44)
             else:
                 self.collapsed = False
+                self.scan_btn.setVisible(True)
                 self.scroll.setVisible(True)
                 self.footer_bar.setVisible(True)
                 self.toggle_btn.setText("收起")
@@ -818,16 +863,95 @@ def launch_overlay_gui(
             self._set_status_hint(f"✅ 极速识别成功（耗时 {ms}ms）· 按左/中/右原序展示")
             self._render_offer(ev)
 
-        def confirm_pick(self, augment_id: str) -> None:
+        def _tick_pick_watch(self) -> None:
+            """自动检测玩家在游戏画面中点击了哪张海克斯卡片（或刷新按钮），无需手动点程序确认！"""
+            if not self._active_offer_cards or self._verifying_pick:
+                if not self._active_offer_cards:
+                    self.pick_watch_timer.stop()
+                return
+
+            state = _get_win_cursor_and_lbutton()
+            if state is None:
+                return
+            px, py, sw, sh, down = state
+            just_clicked = down and not self._was_lbutton_down
+            self._was_lbutton_down = down
+            if not just_clicked:
+                return
+
+            # 排除点在悬浮窗自身区域内的点击
+            geom = self.frameGeometry()
+            if self.isVisible() and geom.contains(px, py):
+                return
+
+            hit = vision_pipeline.classify_screen_click(px, py, sw, sh)
+            if hit is None:
+                return
+
+            action, slot_idx = hit
+            if action == "reroll":
+                self._verifying_pick = True
+
+                def _after_reroll() -> None:
+                    try:
+                        time.sleep(0.65)
+                        self.bridge.auto_reroll_rescan.emit()
+                    finally:
+                        self._verifying_pick = False
+
+                threading.Thread(target=_after_reroll, daemon=True).start()
+                return
+
+            if action == "pick":
+                card = next(
+                    (c for c in self._active_offer_cards if c.get("slot_index") == slot_idx),
+                    None,
+                )
+                if not card and slot_idx < len(self._active_offer_cards):
+                    card = self._active_offer_cards[slot_idx]
+                if not card:
+                    return
+                aid = str(card["augment_id"])
+                self._verifying_pick = True
+
+                def _verify_disappeared() -> None:
+                    try:
+                        time.sleep(0.38)
+                        # 只有确认游戏内三选一弹窗确实消失，才认定玩家真正选中了该卡！
+                        if not vision_pipeline.is_gate_open_on_screen():
+                            self.bridge.auto_picked.emit(aid, slot_idx)
+                    except Exception:
+                        pass
+                    finally:
+                        self._verifying_pick = False
+
+                threading.Thread(target=_verify_disappeared, daemon=True).start()
+
+        def _on_auto_picked(self, augment_id: str, slot_idx: int) -> None:
+            slot_names = ["左卡", "中卡", "右卡"]
+            sname = slot_names[slot_idx] if 0 <= slot_idx < 3 else "海克斯"
+            aug = repo.augments.get(str(augment_id))
+            self.confirm_pick(
+                augment_id,
+                custom_msg=f"🎯 已自动识别你选了【{sname}·{aug.name if aug else augment_id}】，策略与愿望单已更新！",
+            )
+
+        def confirm_pick(
+            self, augment_id: str, custom_msg: str | None = None
+        ) -> None:
             aid = str(augment_id)
             if aid not in router.last_snapshot.selected_augment_ids:
                 router.last_snapshot.selected_augment_ids.append(aid)
             hextech_plugin.set_last_offer(None)
+            self._active_offer_cards = []
+            self.pick_watch_timer.stop()
             self.offer_stage.setVisible(False)
             self._last_auto_offer_sig = ""
+            self._last_rendered_offer_sig = ""
             aug = repo.augments.get(aid)
             self._set_status_hint(
-                f"🎯 已录入「{aug.name if aug else aid}」，流派、出装与下轮愿望单已实时重算！"
+                custom_msg
+                or f"🎯 已录入「{aug.name if aug else aid}」，流派、出装与下轮愿望单已实时重算！"
             )
             payload = router.dispatch(router.last_snapshot)
             self._on_live_payload(payload)
@@ -842,16 +966,30 @@ def launch_overlay_gui(
         def clear_selected_augments(self) -> None:
             router.last_snapshot.selected_augment_ids = []
             hextech_plugin.set_last_offer(None)
+            self._active_offer_cards = []
+            self.pick_watch_timer.stop()
             self.offer_stage.setVisible(False)
             self._last_auto_offer_sig = ""
+            self._last_rendered_offer_sig = ""
             payload = router.dispatch(router.last_snapshot)
             self._on_live_payload(payload)
 
         def _render_offer(self, evaluation: dict[str, Any]) -> None:
             cands = evaluation.get("candidates") or []
             if not cands:
+                self._active_offer_cards = []
+                self.pick_watch_timer.stop()
                 self.offer_stage.setVisible(False)
                 return
+
+            offer_sig = "|".join(str(c.get("augment_id")) for c in cands)
+            if offer_sig == self._last_rendered_offer_sig and self.offer_stage.isVisible():
+                return
+            self._last_rendered_offer_sig = offer_sig
+            self._active_offer_cards = list(cands)
+            self._was_lbutton_down = False
+            if not self.pick_watch_timer.isActive():
+                self.pick_watch_timer.start()
 
             self._clear_layout(self.offer_lay)
 
@@ -917,15 +1055,20 @@ def launch_overlay_gui(
 
             # 底部快捷刷新重扫按钮
             foot = QHBoxLayout()
-            rescan_btn = QPushButton("🔄 我刷新了，重扫(F9)")
+            rescan_btn = QPushButton("🔄 我刷新了，重扫(Alt+F9)")
             rescan_btn.clicked.connect(lambda: self.trigger_screen_scan(manual=True))
             hide_btn = QPushButton("收起三选一")
-            hide_btn.clicked.connect(lambda: self.offer_stage.setVisible(False))
+            hide_btn.clicked.connect(self._hide_offer_stage)
             foot.addWidget(rescan_btn, 1)
             foot.addWidget(hide_btn)
             self.offer_lay.addLayout(foot)
 
             self.offer_stage.setVisible(True)
+
+        def _hide_offer_stage(self) -> None:
+            self.offer_stage.setVisible(False)
+            self._active_offer_cards = []
+            self.pick_watch_timer.stop()
 
         def _render_wishlist(self, plan: dict[str, Any]) -> None:
             self._clear_layout(self.wish_list_lay)
@@ -981,15 +1124,29 @@ def launch_overlay_gui(
             plan = data.get("plan")
 
             if not plan:
+                msg = data.get("message") or diag.get("lcu_status") or "请进入选人或海克斯大乱斗对局。"
+                idle_sig = f"{mode}|{msg}"
+                if idle_sig == self._last_rendered_idle_msg and self._last_plan is None:
+                    return
+                self._last_rendered_idle_msg = idle_sig
+                self._last_rendered_plan_version = -1
+                self._last_plan = None
                 self.title_lbl.setText(f"⚡ 海克斯助手 ({mode})")
                 self.champ_icon_lbl.clear()
                 self.arch_lbl.setText("等待识别英雄...")
-                self.playstyle_lbl.setText(
-                    data.get("message") or diag.get("lcu_status") or "请进入选人或海克斯大乱斗对局。"
-                )
+                self.playstyle_lbl.setText(msg)
                 self.bench_lbl.setVisible(False)
                 self.fun_lbl.setVisible(False)
                 return
+
+            # 关键性能优化：plan_version 未变化时直接跳过全部 Qt 控件销毁与重绘，杜绝游戏掉帧微卡！
+            plan_version = int(data.get("plan_version", 0))
+            if data.get("last_offer"):
+                self._render_offer(data["last_offer"])
+            if plan_version == self._last_rendered_plan_version and self._last_plan is not None:
+                return
+            self._last_rendered_plan_version = plan_version
+            self._last_rendered_idle_msg = ""
 
             self._last_plan = plan
             cid = str(plan.get("champion_id", ""))

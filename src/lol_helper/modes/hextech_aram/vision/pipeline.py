@@ -202,21 +202,66 @@ class AugmentVisionPipeline:
             self._full_ocr = RapidOCR(use_cls=False)
         return self._full_ocr
 
-    def is_gate_likely_open(self, frame_bgr: Any) -> bool:
-        """极低开销门控：检测底部青蓝色「隐藏卡片」按钮特征（耗时 < 1ms）。"""
-        import cv2  # type: ignore[import-untyped]
+    def _is_gate_crop_open(self, crop_bgr: Any) -> bool:
+        """精确青蓝色门控判定（实机标定 BGR ≈ 100, 87, 32），免疫极地冰面和白光误触。"""
+        if crop_bgr is None or crop_bgr.size == 0:
+            return False
+        b_mean = float(crop_bgr[:, :, 0].mean())
+        g_mean = float(crop_bgr[:, :, 1].mean())
+        r_mean = float(crop_bgr[:, :, 2].mean())
+        return (
+            65.0 <= b_mean <= 155.0
+            and 55.0 <= g_mean <= 135.0
+            and r_mean <= 72.0
+            and (b_mean - r_mean) >= 38.0
+            and (g_mean - r_mean) >= 28.0
+        )
 
+    def is_gate_likely_open(self, frame_bgr: Any) -> bool:
         h, w = frame_bgr.shape[:2]
         profile = self.select_profile(w, h)
         x1, y1, x2, y2 = profile.gate_roi.to_pixels(w, h)
-        crop = frame_bgr[y1:y2, x1:x2]
-        if crop.size == 0:
-            return False
-        # 按钮呈青蓝色（B 和 G 通道明显高于 R 通道）
-        b_mean = float(crop[:, :, 0].mean())
-        g_mean = float(crop[:, :, 1].mean())
-        r_mean = float(crop[:, :, 2].mean())
-        return b_mean > r_mean + 22.0 and g_mean > r_mean + 15.0 and b_mean > 65.0
+        return self._is_gate_crop_open(frame_bgr[y1:y2, x1:x2])
+
+    def is_gate_open_on_screen(self) -> bool:
+        """超轻量局部门控截屏：仅截取底部青蓝按钮 ~40KB 区域（<0.5ms，不截全屏，极省性能）。"""
+        import mss  # type: ignore[import-untyped]
+        import numpy as np  # type: ignore[import-untyped]
+
+        with mss.mss() as sct:
+            mon = sct.monitors[1]
+            w, h = int(mon["width"]), int(mon["height"])
+            profile = self.select_profile(w, h)
+            x1, y1, x2, y2 = profile.gate_roi.to_pixels(w, h)
+            region = {
+                "left": int(mon["left"]) + x1,
+                "top": int(mon["top"]) + y1,
+                "width": max(4, x2 - x1),
+                "height": max(4, y2 - y1),
+            }
+            shot = np.array(sct.grab(region))
+        return self._is_gate_crop_open(shot[:, :, :3])
+
+    def classify_screen_click(
+        self, px: int, py: int, width: int, height: int
+    ) -> tuple[str, int] | None:
+        """判断鼠标左键点击是否落在左/中/右三张海克斯卡片或下方三个刷新按钮上。"""
+        if width <= 0 or height <= 0:
+            return None
+        nx = px / width
+        ny = py / height
+        profile = self.select_profile(width, height)
+
+        # 三张卡片点击区（按卡片标题 ROI 中心向外扩展至整张卡片主体 y=0.175..0.678）
+        for idx, box in enumerate(profile.card_title_rois):
+            cx = box.x + box.w * 0.5
+            half_w = box.w * 0.54
+            if (cx - half_w) <= nx <= (cx + half_w):
+                if 0.175 <= ny <= 0.678:
+                    return ("pick", idx)
+                if 0.682 <= ny <= 0.738 and abs(nx - cx) <= box.w * 0.28:
+                    return ("reroll", idx)
+        return None
 
     def match_ocr_texts(
         self, raw_texts: list[str], profile_name: str = "text", elapsed_ms: float = 0.0
@@ -249,7 +294,9 @@ class AugmentVisionPipeline:
                     parts.append(item[1])
         return "".join(parts).strip()
 
-    def _ocr_single_card_title(self, frame_bgr: Any, box: RoiBox) -> tuple[str, AugmentInfo | None]:
+    def _ocr_single_card_title(
+        self, frame_bgr: Any, box: RoiBox, min_score: float = 65.0
+    ) -> tuple[str, AugmentInfo | None]:
         import cv2  # type: ignore[import-untyped]
 
         h, w = frame_bgr.shape[:2]
@@ -258,7 +305,6 @@ class AugmentVisionPipeline:
         if crop.size == 0:
             return "", None
 
-        # 1. 极速通道：基于白色文字亮度自动裁掉左右黑边，直接跑纯识别模型（~12ms/卡）
         gray = cv2.cvtColor(crop, cv2.COLOR_BGR2GRAY)
         bright_cols = gray.max(axis=0) > 130
         trimmed = crop
@@ -270,11 +316,14 @@ class AugmentVisionPipeline:
         fast_ocr = self._get_fast_ocr()
         res, _ = fast_ocr(trimmed, use_det=False, use_cls=False, use_rec=True)
         raw_text = self._extract_rec_text(res)
-        matched = self.engine.resolve_augment_by_ocr_text(raw_text) if raw_text else None
+        matched = (
+            self.engine.resolve_augment_by_ocr_text(raw_text, min_score=min_score)
+            if raw_text
+            else None
+        )
         if matched is not None:
             return raw_text, matched
 
-        # 2. 兜底通道：仅当极速通道未匹配到（例如特殊缩放比例偏移）时，扩大一点纵向区域跑完整 det+rec
         y1_fb = max(0, int(round((box.y - 0.012) * h)))
         y2_fb = min(h, int(round((box.y + box.h + 0.012) * h)))
         fb_crop = frame_bgr[y1_fb:y2_fb, x1:x2]
@@ -283,10 +332,16 @@ class AugmentVisionPipeline:
         full_ocr = self._get_full_ocr()
         res_fb, _ = full_ocr(fb_crop, use_cls=False)
         fb_text = self._extract_rec_text(res_fb)
-        fb_matched = self.engine.resolve_augment_by_ocr_text(fb_text) if fb_text else None
+        fb_matched = (
+            self.engine.resolve_augment_by_ocr_text(fb_text, min_score=min_score)
+            if fb_text
+            else None
+        )
         return (fb_text or raw_text), fb_matched
 
-    def detect_from_bgr_frame(self, frame_bgr: Any) -> DetectedOffer:
+    def detect_from_bgr_frame(
+        self, frame_bgr: Any, min_score: float = 65.0
+    ) -> DetectedOffer:
         t0 = time.perf_counter()
         h, w = frame_bgr.shape[:2]
         profile = self.select_profile(w, h)
@@ -296,7 +351,7 @@ class AugmentVisionPipeline:
         seen_ids: set[str] = set()
 
         for box in profile.card_title_rois:
-            txt, aug = self._ocr_single_card_title(frame_bgr, box)
+            txt, aug = self._ocr_single_card_title(frame_bgr, box, min_score=min_score)
             raw_texts.append(txt)
             if aug is not None and aug.id not in seen_ids:
                 seen_ids.add(aug.id)
@@ -331,17 +386,68 @@ class AugmentVisionPipeline:
         return self.detect_from_bgr_frame(img)
 
     def capture_primary_screen_and_detect(self, check_gate: bool = False) -> DetectedOffer:
-        import cv2  # type: ignore[import-untyped]
+        """高性能截屏识卡：
+        - 门控开启时，先仅截 40KB 蓝色按钮小块，未弹窗直接 <0.5ms 返回，完全不截全屏！
+        - 识别阶段也仅截取中间细长标题条带（比截全屏省 90%+ 内存带宽）。
+        """
         import mss  # type: ignore[import-untyped]
         import numpy as np  # type: ignore[import-untyped]
 
-        with mss.mss() as sct:
-            monitor = sct.monitors[1]
-            shot = np.array(sct.grab(monitor))
-        frame_bgr = cv2.cvtColor(shot, cv2.COLOR_BGRA2BGR)
-        if check_gate and not self.is_gate_likely_open(frame_bgr):
+        t0 = time.perf_counter()
+        if check_gate and not self.is_gate_open_on_screen():
             return DetectedOffer(raw_texts=[], matched_augments=[], profile_used="gate_closed")
-        return self.detect_from_bgr_frame(frame_bgr)
+
+        with mss.mss() as sct:
+            mon = sct.monitors[1]
+            w, h = int(mon["width"]), int(mon["height"])
+            profile = self.select_profile(w, h)
+            # 仅截取包含三张卡标题的局部横向条带（y=0.37..0.46，高度仅占屏幕 9%！）
+            band_y1 = max(0, int(round(0.370 * h)))
+            band_y2 = min(h, int(round(0.460 * h)))
+            region = {
+                "left": int(mon["left"]),
+                "top": int(mon["top"]) + band_y1,
+                "width": w,
+                "height": max(16, band_y2 - band_y1),
+            }
+            shot = np.array(sct.grab(region))
+
+        band_bgr = shot[:, :, :3]
+        band_h = band_bgr.shape[0]
+        min_score = 78.0 if check_gate else 65.0
+
+        raw_texts: list[str] = []
+        matched: list[AugmentInfo] = []
+        seen_ids: set[str] = set()
+
+        for box in profile.card_title_rois:
+            # 将全屏归一化 y 换算为条带局部归一化 y
+            y1_abs = box.y * h - band_y1
+            rel_box = RoiBox(
+                x=box.x,
+                y=max(0.0, y1_abs / max(1, band_h)),
+                w=box.w,
+                h=min(1.0, (box.h * h) / max(1, band_h)),
+            )
+            txt, aug = self._ocr_single_card_title(band_bgr, rel_box, min_score=min_score)
+            raw_texts.append(txt)
+            if aug is not None and aug.id not in seen_ids:
+                seen_ids.add(aug.id)
+                matched.append(aug)
+
+        # 自动门控模式下必须至少高置信度命中 2 张卡，杜绝团战蓝光误弹出！
+        if check_gate and len(matched) < 2:
+            return DetectedOffer(raw_texts=raw_texts, matched_augments=[], profile_used="low_conf")
+
+        elapsed_ms = (time.perf_counter() - t0) * 1000.0
+        self._last_scan_ts = time.time()
+        self._last_detected_ids = tuple(a.id for a in matched)
+        return DetectedOffer(
+            raw_texts=raw_texts,
+            matched_augments=matched,
+            profile_used=profile.name,
+            elapsed_ms=round(elapsed_ms, 1),
+        )
 
     def match_icon_patch(
         self, patch_bgr: Any, min_similarity: float = 0.72
