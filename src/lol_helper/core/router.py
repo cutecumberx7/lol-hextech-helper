@@ -1,6 +1,8 @@
 from __future__ import annotations
 
 import logging
+import threading
+import time
 from typing import Any
 
 from lol_helper.config import AppConfig
@@ -29,6 +31,8 @@ class ModeRouter:
         self.live = LiveClientReader(config)
         self.last_snapshot = LiveGameSnapshot()
         self._last_log_sig: str = ""
+        self._poll_lock = threading.Lock()
+        self._last_poll_ts: float = 0.0
 
     def _log_state_change(self, snap: LiveGameSnapshot) -> None:
         sig = f"{snap.source}|{snap.phase.value}|{snap.mode.value}|{snap.champion_id}"
@@ -53,6 +57,15 @@ class ModeRouter:
         }
 
     def poll_once(self) -> LiveGameSnapshot:
+        """线程安全轮询（带 0.6s 防重合并，悬浮窗与网页版同时开时绝不并发冲突）。"""
+        with self._poll_lock:
+            now = time.monotonic()
+            if now - self._last_poll_ts < 0.6:
+                return self.last_snapshot
+            self._last_poll_ts = now
+            return self._poll_unlocked()
+
+    def _poll_unlocked(self) -> LiveGameSnapshot:
         # 1. 优先探测局内 2999 接口（进泉水后最直接、含实时装备与属性）
         raw_live = self.live.fetch_raw()
         if raw_live is not None:

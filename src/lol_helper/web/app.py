@@ -115,7 +115,7 @@ def create_app(config: AppConfig | None = None) -> FastAPI:
 
     @app.get("/")
     def index() -> FileResponse:
-        return FileResponse(STATIC_DIR / "index.html")
+        return FileResponse(cfg.static_dir / "index.html")
 
     @app.get("/api/status")
     def get_status() -> dict[str, Any]:
@@ -243,15 +243,18 @@ def create_app(config: AppConfig | None = None) -> FastAPI:
                 status_code=503, detail="本地数据包尚未加载，请先执行热更新同步。"
             )
         cand_ids = list(req.candidate_ids)
+        slot_indices: list[int] | None = None
         if not cand_ids and req.ocr_texts:
             detected = vision_pipeline.match_ocr_texts(req.ocr_texts)
             cand_ids = [a.id for a in detected.matched_augments]
+            slot_indices = detected.slot_indices
         evaluation = hextech_plugin.engine.evaluate_offer(
             champion_id=req.champion_id,
             candidate_ids=cand_ids,
             selected_augment_ids=req.selected_augment_ids,
             enemy_champion_ids=req.enemy_champion_ids,
             owned_item_ids=req.owned_item_ids,
+            slot_indices=slot_indices,
         )
         hextech_plugin.set_last_offer(evaluation)
         return evaluation.model_dump()
@@ -315,6 +318,7 @@ def create_app(config: AppConfig | None = None) -> FastAPI:
             selected_augment_ids=router.last_snapshot.selected_augment_ids,
             enemy_champion_ids=router.last_snapshot.enemy_champion_ids,
             owned_item_ids=router.last_snapshot.owned_item_ids,
+            slot_indices=detected.slot_indices,
         )
         hextech_plugin.set_last_offer(evaluation)
         return {

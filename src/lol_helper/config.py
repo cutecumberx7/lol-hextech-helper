@@ -1,18 +1,54 @@
 from __future__ import annotations
 
 import os
+import shutil
+import sys
 from dataclasses import dataclass, field
 from pathlib import Path
 
+
+def _is_frozen() -> bool:
+    return bool(getattr(sys, "frozen", False))
+
+
+def resolve_bundle_root() -> Path:
+    """兼容源码运行与 PyInstaller 独立 .exe（sys._MEIPASS）的资源根目录。"""
+    if _is_frozen():
+        meipass = getattr(sys, "_MEIPASS", None)
+        if meipass:
+            return Path(meipass).resolve()
+        return Path(sys.executable).resolve().parent
+    return Path(__file__).resolve().parent.parent.parent
+
+
+def resolve_package_resource(rel_path: str) -> Path:
+    if _is_frozen():
+        cand = resolve_bundle_root() / "lol_helper" / rel_path
+        if cand.exists():
+            return cand
+    return Path(__file__).resolve().parent / rel_path
+
+
 PACKAGE_DIR = Path(__file__).resolve().parent
-PROJECT_ROOT = PACKAGE_DIR.parent.parent
-SEEDS_DIR = PACKAGE_DIR / "data" / "seeds"
+PROJECT_ROOT = resolve_bundle_root()
+SEEDS_DIR = resolve_package_resource("data/seeds")
+STATIC_WEB_DIR = resolve_package_resource("web/static")
 
 
 def default_data_cache_dir() -> Path:
     env_dir = os.getenv("LOL_HELPER_DATA_DIR")
     if env_dir:
         return Path(env_dir).expanduser().resolve()
+    if _is_frozen():
+        # .exe 模式下把可写数据目录放在 exe 同级 data_cache，首次启动自动从内置包拷贝初始缓存
+        writable_dir = Path(sys.executable).resolve().parent / "data_cache"
+        bundled_cache = resolve_bundle_root() / "data_cache"
+        if not (writable_dir / "manifest.json").exists() and bundled_cache.exists():
+            try:
+                shutil.copytree(bundled_cache, writable_dir, dirs_exist_ok=True)
+            except Exception:
+                pass
+        return writable_dir
     return PROJECT_ROOT / "data_cache"
 
 
@@ -20,10 +56,10 @@ def default_data_cache_dir() -> Path:
 class AppConfig:
     data_dir: Path = field(default_factory=default_data_cache_dir)
     seeds_dir: Path = SEEDS_DIR
+    static_dir: Path = STATIC_WEB_DIR
     host: str = field(default_factory=lambda: os.getenv("LOL_HELPER_HOST", "127.0.0.1"))
     port: int = field(default_factory=lambda: int(os.getenv("LOL_HELPER_PORT", "8765")))
 
-    # 官方与开源社区数据源（可通过环境变量覆盖为国内镜像/自建 R2）
     ddragon_base: str = field(
         default_factory=lambda: os.getenv(
             "LOL_DDRAGON_BASE", "https://ddragon.leagueoflegends.com"
@@ -40,12 +76,10 @@ class AppConfig:
             "https://raw.githubusercontent.com/czgreat/aramhex-data/main",
         )
     )
-    # 未来可配置你自己的云端数据包 manifest.json，实现免打包一键热更新
     remote_manifest_url: str | None = field(
         default_factory=lambda: os.getenv("LOL_REMOTE_MANIFEST_URL")
     )
 
-    # 国服常见 WeGame / 英雄联盟客户端 lockfile 探测路径（支持手动覆盖）
     lockfile_path: str | None = field(
         default_factory=lambda: os.getenv("LOL_LOCKFILE_PATH")
     )
@@ -60,7 +94,6 @@ class AppConfig:
 
     live_client_url: str = "https://127.0.0.1:2999/liveclientdata/allgamedata"
     http_timeout: float = 20.0
-    # 默认选用的国服统计分段：all / casual / mid / high / top
     stats_band: str = field(
         default_factory=lambda: os.getenv("LOL_STATS_BAND", "all")
     )

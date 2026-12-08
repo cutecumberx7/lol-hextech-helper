@@ -113,7 +113,7 @@ def launch_overlay_gui(
 ) -> int:
     """启动单进程实战级悬浮窗 + 系统托盘图标（所有数据内存直连，零 HTTP 超时，零 UI 阻塞）。"""
     from PySide6.QtCore import QObject, QPoint, QSize, Qt, QTimer, Signal  # type: ignore[import-untyped]
-    from PySide6.QtGui import QAction, QColor, QIcon, QPainter, QPixmap  # type: ignore[import-untyped]
+    from PySide6.QtGui import QAction, QColor, QCursor, QIcon, QPainter, QPixmap  # type: ignore[import-untyped]
     from PySide6.QtWidgets import (  # type: ignore[import-untyped]
         QApplication,
         QFrame,
@@ -159,6 +159,7 @@ def launch_overlay_gui(
         status_message = Signal(str)
         auto_picked = Signal(str, int)
         auto_reroll_rescan = Signal()
+        icon_ready = Signal()
 
     class CombatOverlayWindow(QWidget):
         def __init__(self) -> None:
@@ -171,6 +172,7 @@ def launch_overlay_gui(
             self.bridge.auto_reroll_rescan.connect(
                 lambda: self.trigger_screen_scan(manual=True)
             )
+            self.bridge.icon_ready.connect(self._on_icon_downloaded)
 
             self.collapsed = False
             self.auto_scan_enabled = False
@@ -191,6 +193,7 @@ def launch_overlay_gui(
             self._active_offer_cards: list[dict[str, Any]] = []
             self._last_plan: dict[str, Any] | None = None
             self._pixmap_cache: dict[str, QPixmap] = {}
+            self._downloading_icons: set[str] = set()
 
             self.setWindowTitle("LOL 海克斯大乱斗实时助手")
             self.setWindowFlags(
@@ -351,7 +354,7 @@ def launch_overlay_gui(
             tools = QHBoxLayout()
             tools.setSpacing(6)
             self.auto_btn = QPushButton("自动识卡: 关")
-            self.auto_btn.setToolTip("开启后在局内弹出三选一时自动识别，无需手动按 F9")
+            self.auto_btn.setToolTip("开启后在局内弹出三选一时自动识别，无需手动按 Alt+F9")
             self.auto_btn.clicked.connect(self.toggle_auto_scan)
             web_btn = QPushButton("🌐 网页版")
             web_btn.clicked.connect(lambda: webbrowser.open(web_url))
@@ -537,6 +540,9 @@ def launch_overlay_gui(
             self.activateWindow()
 
         def _quit_app(self) -> None:
+            self.poll_timer.stop()
+            self.auto_scan_timer.stop()
+            self.pick_watch_timer.stop()
             _unregister_win_hotkeys(int(self.winId()))
             self.tray.hide()
             if on_quit is not None:
@@ -608,7 +614,7 @@ def launch_overlay_gui(
             self._set_status_hint(
                 "已开启局内自动感应：弹出海克斯三选一时自动识别！"
                 if self.auto_scan_enabled
-                else "已关闭自动感应，可随时按 F9 手动识卡。"
+                else "已关闭自动感应，可随时按 Alt+F9 手动识卡。"
             )
 
         def switch_wish_tab(self, rarity: str) -> None:
@@ -702,21 +708,19 @@ def launch_overlay_gui(
                 elif item.layout() is not None:
                     CombatOverlayWindow._clear_layout(item.layout())
 
+        def _on_icon_downloaded(self) -> None:
+            # 新图标后台下载落盘后，仅在有当前策略时触发一次轻量重绘
+            if self._last_plan is not None:
+                self._last_rendered_plan_version = -1
+                payload = router.dispatch(router.last_snapshot)
+                self._on_live_payload(payload)
+
         def _load_local_or_remote_pixmap(
             self, cache_path: Path, url: str, size: int
         ) -> QPixmap | None:
             key = f"{cache_path.name}:{size}"
             if key in self._pixmap_cache:
                 return self._pixmap_cache[key]
-            if not cache_path.exists() and url:
-                try:
-                    import httpx
-
-                    r = httpx.get(url, timeout=2.0)
-                    if r.status_code == 200 and len(r.content) > 100:
-                        cache_path.write_bytes(r.content)
-                except Exception:
-                    return None
             if cache_path.exists():
                 pm = QPixmap(str(cache_path))
                 if not pm.isNull():
@@ -728,6 +732,25 @@ def launch_overlay_gui(
                     )
                     self._pixmap_cache[key] = scaled
                     return scaled
+
+            # 严禁在 Qt UI 主线程同步发 HTTP！未缓存图标放后台线程拉取，0ms 不阻塞游戏画面
+            if url and str(cache_path) not in self._downloading_icons:
+                self._downloading_icons.add(str(cache_path))
+
+                def _dl() -> None:
+                    try:
+                        import httpx
+
+                        r = httpx.get(url, timeout=4.0)
+                        if r.status_code == 200 and len(r.content) > 100:
+                            cache_path.write_bytes(r.content)
+                            self.bridge.icon_ready.emit()
+                    except Exception:
+                        pass
+                    finally:
+                        self._downloading_icons.discard(str(cache_path))
+
+                threading.Thread(target=_dl, daemon=True).start()
             return None
 
         def _aug_pixmap(self, augment_id: str, size: int = 34) -> QPixmap | None:
@@ -828,6 +851,7 @@ def launch_overlay_gui(
                         selected_augment_ids=router.last_snapshot.selected_augment_ids,
                         enemy_champion_ids=router.last_snapshot.enemy_champion_ids,
                         owned_item_ids=router.last_snapshot.owned_item_ids,
+                        slot_indices=detected.slot_indices,
                     )
                     hextech_plugin.set_last_offer(evaluation)
                     self.bridge.scan_finished.emit(
@@ -879,9 +903,8 @@ def launch_overlay_gui(
             if not just_clicked:
                 return
 
-            # 排除点在悬浮窗自身区域内的点击
-            geom = self.frameGeometry()
-            if self.isVisible() and geom.contains(px, py):
+            # DPI 安全：使用 Qt 逻辑坐标 QCursor.pos() 对照 frameGeometry() 排除点在悬浮窗内的点击
+            if self.isVisible() and self.frameGeometry().contains(QCursor.pos()):
                 return
 
             hit = vision_pipeline.classify_screen_click(px, py, sw, sh)
@@ -1027,7 +1050,10 @@ def launch_overlay_gui(
                 row.addWidget(icon_lbl)
 
                 bg_c, fg_c = _tier_colors(str(c.get("tier", "B")))
-                slot_tag = slot_names[idx] if idx < 3 else f"#{idx+1}"
+                slot_idx = c.get("slot_index")
+                if slot_idx is None:
+                    slot_idx = idx
+                slot_tag = slot_names[slot_idx] if 0 <= slot_idx < 3 else f"#{idx+1}"
                 wr = float(c.get("smoothed_win_rate", 0.5)) * 100
                 reason = (c.get("reasons") or [""])[0]
                 badges = " ".join((c.get("badges") or [])[:2])
@@ -1131,6 +1157,9 @@ def launch_overlay_gui(
                 self._last_rendered_idle_msg = idle_sig
                 self._last_rendered_plan_version = -1
                 self._last_plan = None
+                self._hide_offer_stage()
+                self._last_rendered_offer_sig = ""
+                self._last_auto_offer_sig = ""
                 self.title_lbl.setText(f"⚡ 海克斯助手 ({mode})")
                 self.champ_icon_lbl.clear()
                 self.arch_lbl.setText("等待识别英雄...")

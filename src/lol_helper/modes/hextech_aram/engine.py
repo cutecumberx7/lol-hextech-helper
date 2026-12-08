@@ -351,6 +351,7 @@ class HextechAramEngine:
         selected_augment_ids: list[str] | None = None,
         enemy_champion_ids: list[str] | None = None,
         owned_item_ids: list[str] | None = None,
+        slot_indices: list[int] | None = None,
     ) -> OfferEvaluation:
         """评估当前弹出的 3 选 1 海克斯，给出最优选择、双标签和是否建议刷新。"""
         champ = self.repo.champions.get(str(champion_id))
@@ -363,7 +364,11 @@ class HextechAramEngine:
         for idx, cid in enumerate(candidate_ids):
             rec = self.score_augment(champion_id, str(cid), sel_ids, enemies, owned)
             if rec:
-                rec.slot_index = idx
+                rec.slot_index = (
+                    slot_indices[idx]
+                    if slot_indices and idx < len(slot_indices)
+                    else idx
+                )
                 recs.append(rec)
 
         best_id: str | None = None

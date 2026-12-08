@@ -3,7 +3,7 @@ from __future__ import annotations
 import json
 import logging
 import time
-from dataclasses import asdict, dataclass
+from dataclasses import asdict, dataclass, field
 from pathlib import Path
 from typing import Any
 
@@ -72,6 +72,7 @@ DEFAULT_PROFILE_21_9 = ResolutionProfile(
 class DetectedOffer:
     raw_texts: list[str]
     matched_augments: list[AugmentInfo]
+    slot_indices: list[int] = field(default_factory=list)
     profile_used: str = "text"
     elapsed_ms: float = 0.0
 
@@ -267,15 +268,18 @@ class AugmentVisionPipeline:
         self, raw_texts: list[str], profile_name: str = "text", elapsed_ms: float = 0.0
     ) -> DetectedOffer:
         matched: list[AugmentInfo] = []
+        slot_indices: list[int] = []
         seen_ids: set[str] = set()
-        for txt in raw_texts:
+        for idx, txt in enumerate(raw_texts):
             aug = self.engine.resolve_augment_by_ocr_text(txt)
             if aug is not None and aug.id not in seen_ids:
                 seen_ids.add(aug.id)
                 matched.append(aug)
+                slot_indices.append(idx)
         return DetectedOffer(
             raw_texts=raw_texts,
             matched_augments=matched,
+            slot_indices=slot_indices,
             profile_used=profile_name,
             elapsed_ms=round(elapsed_ms, 1),
         )
@@ -348,14 +352,16 @@ class AugmentVisionPipeline:
 
         raw_texts: list[str] = []
         matched: list[AugmentInfo] = []
+        slot_indices: list[int] = []
         seen_ids: set[str] = set()
 
-        for box in profile.card_title_rois:
+        for idx, box in enumerate(profile.card_title_rois):
             txt, aug = self._ocr_single_card_title(frame_bgr, box, min_score=min_score)
             raw_texts.append(txt)
             if aug is not None and aug.id not in seen_ids:
                 seen_ids.add(aug.id)
                 matched.append(aug)
+                slot_indices.append(idx)
 
         elapsed_ms = (time.perf_counter() - t0) * 1000.0
         self._last_scan_ts = time.time()
@@ -363,6 +369,7 @@ class AugmentVisionPipeline:
         return DetectedOffer(
             raw_texts=raw_texts,
             matched_augments=matched,
+            slot_indices=slot_indices,
             profile_used=profile.name,
             elapsed_ms=round(elapsed_ms, 1),
         )
@@ -418,9 +425,10 @@ class AugmentVisionPipeline:
 
         raw_texts: list[str] = []
         matched: list[AugmentInfo] = []
+        slot_indices: list[int] = []
         seen_ids: set[str] = set()
 
-        for box in profile.card_title_rois:
+        for idx, box in enumerate(profile.card_title_rois):
             # 将全屏归一化 y 换算为条带局部归一化 y
             y1_abs = box.y * h - band_y1
             rel_box = RoiBox(
@@ -434,6 +442,7 @@ class AugmentVisionPipeline:
             if aug is not None and aug.id not in seen_ids:
                 seen_ids.add(aug.id)
                 matched.append(aug)
+                slot_indices.append(idx)
 
         # 自动门控模式下必须至少高置信度命中 2 张卡，杜绝团战蓝光误弹出！
         if check_gate and len(matched) < 2:
@@ -445,6 +454,7 @@ class AugmentVisionPipeline:
         return DetectedOffer(
             raw_texts=raw_texts,
             matched_augments=matched,
+            slot_indices=slot_indices,
             profile_used=profile.name,
             elapsed_ms=round(elapsed_ms, 1),
         )

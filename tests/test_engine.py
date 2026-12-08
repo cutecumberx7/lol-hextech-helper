@@ -302,3 +302,13 @@ def test_plan_caching_and_screen_click_classification() -> None:
     assert vision.classify_screen_click(int(0.691 * 2560), int(0.45 * 1440), 2560, 1440) == ("pick", 2)
     assert vision.classify_screen_click(int(0.500 * 2560), int(0.705 * 1440), 2560, 1440) == ("reroll", 1)
     assert vision.classify_screen_click(100, 100, 2560, 1440) is None
+
+    # 验证中间卡未识别时，左卡仍为 slot 0、右卡仍为 slot 2（不标错为中卡）
+    det_partial = vision.match_ocr_texts(["珠光户手", "", "尤里咔"])
+    assert det_partial.slot_indices == [0, 2]
+    ev_partial = plugin.engine.evaluate_offer(
+        "103",
+        [a.id for a in det_partial.matched_augments],
+        slot_indices=det_partial.slot_indices,
+    )
+    assert [c.slot_index for c in ev_partial.candidates] == [0, 2]
