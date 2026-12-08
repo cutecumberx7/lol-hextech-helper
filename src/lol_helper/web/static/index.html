@@ -878,9 +878,10 @@
         <div class="strategy-box">
           <div>
             <div style="display:flex;align-items:center;justify-content:space-between;margin-bottom:5px;">
-              <span class="muted" style="font-weight:700;color:var(--text-2);">本局打法思路</span>
+              <span class="muted" style="font-weight:700;color:var(--text-2);">本局玩法方向 & 打法思路</span>
               <button class="btn-ghost" onclick="askCoach()">🤖 生成战术点评</button>
             </div>
+            <div id="styleSwitcher" class="badge-row" style="margin-bottom:8px;"></div>
             <ul id="playstyleList" class="strategy-list"></ul>
             <div id="coachOutput" class="coach-output"></div>
           </div>
@@ -972,6 +973,7 @@
     let selectedAugIds = [];
     let enemyChampIds = [];
     let ownedItemIds = [];
+    let targetFunBuildId = null;
     let liveSyncEnabled = true;
     let lastLiveChampId = null;
     let lastLiveSig = '';
@@ -1131,6 +1133,7 @@
       currentChampId = cid;
       selectedAugIds = [];
       ownedItemIds = [];
+      targetFunBuildId = null;
       document.getElementById('offerSection').style.display = 'none';
       renderChampions();
       renderLoadoutSlots();
@@ -1228,6 +1231,18 @@
       }).join('');
     }
 
+    async function setTargetFunBuild(fbId) {
+      targetFunBuildId = fbId || null;
+      try {
+        await fetch('/api/live/set-fun-build', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ fun_build_id: targetFunBuildId }),
+        });
+      } catch (_) {}
+      await refreshPlan();
+    }
+
     async function refreshPlan() {
       if (!currentChampId) return;
       const plan = await fetch('/api/hextech/plan', {
@@ -1238,6 +1253,7 @@
           selected_augment_ids: selectedAugIds,
           enemy_champion_ids: enemyChampIds,
           owned_item_ids: ownedItemIds,
+          target_fun_build_id: targetFunBuildId,
         }),
       }).then(r => r.json());
 
@@ -1245,6 +1261,17 @@
       document.getElementById('heroAvatar').src = plan.champion_icon_url || (champ?.icon_url || '');
       document.getElementById('heroHeader').textContent = `${plan.champion_name}${champ?.title ? ' · ' + champ.title : ''}`;
       document.getElementById('archetypeBadge').textContent = `⚡ 当前锁定流派：${plan.locked_archetype}`;
+
+      const activeFb = plan.target_fun_build_id || null;
+      document.getElementById('styleSwitcher').innerHTML = `
+        <button class="${!activeFb ? 'btn-primary' : 'btn-ghost'}" onclick="setTargetFunBuild(null)">🏆 上分最优（默认）</button>
+        ${(plan.fun_builds || []).map(fb => `
+          <button class="${activeFb === fb.id ? 'btn-prismatic' : 'btn-ghost'}" onclick="setTargetFunBuild('${fb.id}')" title="${escapeHtml(fb.subtitle)}">
+            🎉 ${fb.title}
+          </button>
+        `).join('')}
+      `;
+
       document.getElementById('playstyleList').innerHTML =
         (plan.playstyle_summary || []).map(s => `<li>${s}</li>`).join('');
       document.getElementById('counterBox').innerHTML =
@@ -1279,14 +1306,18 @@
           `).join('')
         : '';
 
-      document.getElementById('funBuilds').innerHTML = (plan.fun_builds || []).map(fb => `
-        <div class="fun-card">
+      document.getElementById('funBuilds').innerHTML = (plan.fun_builds || []).map(fb => {
+        const isLocked = activeFb === fb.id;
+        return `
+        <div class="fun-card" style="${isLocked ? 'border-color:#14d8c8;box-shadow:0 0 18px rgba(20,216,200,0.2);' : ''}">
           <div class="fun-head">
             <div>
               <div class="fun-title">🎉 ${fb.title}</div>
               <div class="muted">${fb.subtitle}</div>
             </div>
-            <div style="color:var(--gold-tier);font-size:12px;">${'★'.repeat(fb.fun_rating)}</div>
+            <button class="${isLocked ? 'btn-primary' : 'btn-ghost'}" onclick="setTargetFunBuild('${isLocked ? '' : fb.id}')">
+              ${isLocked ? '✓ 已锁定此流派' : '🎯 锁定这套玩法'}
+            </button>
           </div>
           <div class="fun-aug-strip">
             ${(fb.key_augments || []).map(ka => `
@@ -1300,7 +1331,8 @@
           </div>
           <div style="font-size:12.5px;line-height:1.55;color:var(--text-2);">${fb.playstyle_tip}</div>
         </div>
-      `).join('') || '<span class="muted">暂无匹配整活流派</span>';
+      `;
+      }).join('') || '<span class="muted">暂无匹配整活流派</span>';
     }
 
     function renderWishCol(elId, list) {
@@ -1357,6 +1389,7 @@
           champion_id: currentChampId,
           selected_augment_ids: selectedAugIds,
           enemy_champion_ids: enemyChampIds,
+          target_fun_build_id: targetFunBuildId,
           ...payload,
         }),
       }).then(r => r.json());

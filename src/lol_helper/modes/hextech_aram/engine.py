@@ -40,6 +40,34 @@ class HextechAramEngine:
 
     def __init__(self, repo: DataRepository) -> None:
         self.repo = repo
+        # 统计每个海克斯在多少个英雄上出现过（<=30 个英雄视作“英雄专属/稀缺质变”海克斯）
+        self._augment_hero_breadth: dict[str, int] = {}
+        for amap in repo.hero_augments.values():
+            for aid, st in amap.items():
+                if st.games >= 50:
+                    self._augment_hero_breadth[aid] = (
+                        self._augment_hero_breadth.get(aid, 0) + 1
+                    )
+
+    def _get_fun_build(self, fun_build_id: str | None) -> Any | None:
+        if not fun_build_id:
+            return None
+        return next((f for f in self.repo.fun_builds if f.id == fun_build_id), None)
+
+    @staticmethod
+    def _hero_matches_fun_build(champ: ChampionInfo, fb: Any) -> tuple[bool, bool]:
+        """返回 (是否匹配该英雄, 是否为英雄名精准专属命中)。"""
+        hero_aliases = {champ.name, champ.title}
+        exact_hit = bool(fb.champion_names and (hero_aliases & set(fb.champion_names)))
+        if exact_hit:
+            return True, True
+        if not fb.champion_tags:
+            return False, False
+        champ_tags = set(champ.tags)
+        # 防止带 Tank 的硬辅（如机器人/牛头）被推到软辅奶盾流
+        if fb.id == "fun_enchanter_ring_of_death" and "Tank" in champ_tags:
+            return False, False
+        return bool(champ_tags & set(fb.champion_tags)), False
 
     def resolve_augment_by_ocr_text(
         self, text: str, min_score: float = 65.0
@@ -156,6 +184,7 @@ class HextechAramEngine:
         selected_augment_ids: list[str] | None = None,
         enemy_champion_ids: list[str] | None = None,
         owned_item_ids: list[str] | None = None,
+        target_fun_build_id: str | None = None,
     ) -> AugmentRecommendation | None:
         champ = self.repo.champions.get(str(champion_id))
         aug = self.repo.augments.get(str(augment_id))
@@ -256,21 +285,32 @@ class HextechAramEngine:
         if enemy_profile["healers"] >= 2 and ("爆发斩杀" in cand_tags or "护盾治疗" in cand_tags):
             counter_bonus += 2.5
 
-        # 4. 趣味整活库匹配
-        champ_tags_set = set(champ.tags)
+        # 4. 趣味整活库匹配 + 玩家主动选定娱乐流派强加权
+        target_fb = self._get_fun_build(target_fun_build_id)
         for fb in self.repo.fun_builds:
-            champ_fit = (
-                not fb.champion_tags
-                or bool(champ_tags_set & set(fb.champion_tags))
-                or champ.name in fb.champion_names
-            )
+            champ_fit, _ = self._hero_matches_fun_build(champ, fb)
             if champ_fit and aug.name in fb.key_augment_names:
                 is_fun_hit = True
-                if f"🎉 整活:{fb.title}" not in badges:
+                if f"🎉 整活:{fb.title}" not in badges and len(badges) < 3:
                     badges.append(f"🎉 整活:{fb.title}")
 
+        if target_fb is not None:
+            if aug.name in target_fb.key_augment_names:
+                archetype_bonus = min(16.0, archetype_bonus + 14.0)
+                badges.insert(0, f"🎯 {target_fb.title}核心")
+                reasons.insert(0, f"所选整活流派「{target_fb.title}」核心必追卡！")
+                is_fun_hit = True
+            elif cand_tags & set(target_fb.key_tags):
+                archetype_bonus = min(14.0, archetype_bonus + 6.5)
+                reasons.append(f"契合所选「{target_fb.title}」机制方向")
+
+        # 5. 英雄专属/稀缺质变技能海克斯高亮（如机器人的咒语裂变、地形专家等）
+        breadth = self._augment_hero_breadth.get(aug.id, 999)
+        if 0 < breadth <= 30 and games >= 80:
+            badges.append("✨ 英雄专属质变")
+
         # 汇总总分
-        if selected_augs:
+        if selected_augs or target_fb is not None:
             total_score = (
                 base_score * 0.85 + synergy_bonus + archetype_bonus + counter_bonus
             )
@@ -326,6 +366,7 @@ class HextechAramEngine:
         rarity: Rarity,
         selected_augment_ids: list[str],
         enemy_champion_ids: list[str],
+        target_fun_build_id: str | None = None,
     ) -> float:
         scores: list[float] = []
         selected_set = set(selected_augment_ids)
@@ -333,7 +374,11 @@ class HextechAramEngine:
             if aug.rarity != rarity or aid in selected_set:
                 continue
             rec = self.score_augment(
-                champion_id, aid, selected_augment_ids, enemy_champion_ids
+                champion_id,
+                aid,
+                selected_augment_ids,
+                enemy_champion_ids,
+                target_fun_build_id=target_fun_build_id,
             )
             if rec:
                 scores.append(rec.total_score)
@@ -352,6 +397,7 @@ class HextechAramEngine:
         enemy_champion_ids: list[str] | None = None,
         owned_item_ids: list[str] | None = None,
         slot_indices: list[int] | None = None,
+        target_fun_build_id: str | None = None,
     ) -> OfferEvaluation:
         """评估当前弹出的 3 选 1 海克斯，给出最优选择、双标签和是否建议刷新。"""
         champ = self.repo.champions.get(str(champion_id))
@@ -362,7 +408,14 @@ class HextechAramEngine:
 
         recs: list[AugmentRecommendation] = []
         for idx, cid in enumerate(candidate_ids):
-            rec = self.score_augment(champion_id, str(cid), sel_ids, enemies, owned)
+            rec = self.score_augment(
+                champion_id,
+                str(cid),
+                sel_ids,
+                enemies,
+                owned,
+                target_fun_build_id=target_fun_build_id,
+            )
             if rec:
                 rec.slot_index = (
                     slot_indices[idx]
@@ -385,7 +438,11 @@ class HextechAramEngine:
                 best.badges.insert(0, "🏆 上分最优")
 
             benchmark = self._rarity_benchmark(
-                champion_id, best.rarity, sel_ids, enemies
+                champion_id,
+                best.rarity,
+                sel_ids,
+                enemies,
+                target_fun_build_id=target_fun_build_id,
             )
             if best.total_score < benchmark - 2.0 and not best.triggered_combos:
                 should_reroll = True
@@ -458,8 +515,9 @@ class HextechAramEngine:
         enemy_champion_ids: list[str] | None = None,
         owned_item_ids: list[str] | None = None,
         bench_champion_ids: list[str] | None = None,
+        target_fun_build_id: str | None = None,
     ) -> NextBuildPlan:
-        """进阶核心：根据当前英雄 + 已选海克斯，推演后续怎么玩、怎么出装、以及下一轮最想要什么海克斯。"""
+        """进阶核心：根据当前英雄 + 已选海克斯 + 可选目标娱乐流派，推演后续怎么玩、怎么出装、以及下一轮追梦清单。"""
         champ = self.repo.champions.get(str(champion_id))
         if not champ:
             return NextBuildPlan(champion_id=str(champion_id), champion_name=str(champion_id))
@@ -470,24 +528,23 @@ class HextechAramEngine:
         ]
         enemies = [str(x) for x in (enemy_champion_ids or [])]
         owned_set = {str(x) for x in (owned_item_ids or [])}
+        target_fb = self._get_fun_build(target_fun_build_id)
 
         locked_archetype, matched_rules = self._detect_locked_archetype(
             champ, selected_augs
         )
+        if target_fb is not None:
+            locked_archetype = f"🎉 {target_fb.title}"
 
-        # 1. 匹配趣味整活流派
+        # 1. 匹配趣味整活流派（英雄精准专属流派大幅优先于通用职业流派）
         selected_names = {a.name for a in selected_augs}
         aug_by_name = {a.name: a for a in self.repo.augments.values()}
-        champ_tags = set(champ.tags)
         fun_matches: list[FunBuildMatch] = []
         for fb in self.repo.fun_builds:
-            tag_ok = (
-                not fb.champion_tags
-                or bool(champ_tags & set(fb.champion_tags))
-                or champ.name in fb.champion_names
-            )
+            fit_ok, is_exact_hero = self._hero_matches_fun_build(champ, fb)
             matched = [n for n in fb.key_augment_names if n in selected_names]
-            if not tag_ok and not matched:
+            is_selected_goal = bool(target_fb and fb.id == target_fb.id)
+            if not fit_ok and not matched and not is_selected_goal:
                 continue
             missing = [n for n in fb.key_augment_names if n not in selected_names][:4]
             key_aug_refs: list[AugmentBadgeRef] = []
@@ -502,7 +559,12 @@ class HextechAramEngine:
                         owned=aname in selected_names,
                     )
                 )
-            mscore = len(matched) * 35.0 + (20.0 if tag_ok else 0.0) + fb.fun_rating * 2.0
+            mscore = (
+                (120.0 if is_selected_goal else 0.0)
+                + (60.0 if is_exact_hero else 18.0 if fit_ok else 0.0)
+                + len(matched) * 35.0
+                + fb.fun_rating * 2.0
+            )
             rec_items = []
             for iid in fb.recommended_items:
                 it = self.repo.items.get(iid)
@@ -531,17 +593,21 @@ class HextechAramEngine:
                 )
             )
         fun_matches.sort(key=lambda x: x.match_score, reverse=True)
-        fun_matches = fun_matches[:3]
+        fun_matches = fun_matches[:4]
 
-        # 2. 合成动态后续出装（优先：已选海克斯实证加分装 -> 命中整活核心装 -> 英雄高胜率核心三件套）
+        # 2. 合成动态后续出装（若用户指定了整活目标，优先该套路核心装；否则实证联动装 -> 核心三件套）
         next_items_map: dict[str, ItemAdvice] = {}
+        if target_fb is not None and fun_matches and fun_matches[0].id == target_fb.id:
+            for adv in fun_matches[0].recommended_items:
+                next_items_map[adv.item_id] = adv
+
         for aug in selected_augs:
             for adv in self._item_advice_for_augment(champ.id, aug.id, owned_set):
                 if adv.item_id not in next_items_map:
                     adv.reason = f"因已选「{aug.name}」：{adv.reason}"
                     next_items_map[adv.item_id] = adv
 
-        if fun_matches and fun_matches[0].matched_augments:
+        if target_fb is None and fun_matches and fun_matches[0].matched_augments:
             for adv in fun_matches[0].recommended_items:
                 if adv.item_id not in next_items_map:
                     next_items_map[adv.item_id] = adv
@@ -603,9 +669,14 @@ class HextechAramEngine:
 
         # 4. 生成“这把怎么玩”动态思路摘要
         playstyle_summary: list[str] = []
-        if not selected_augs:
+        if target_fb is not None:
             playstyle_summary.append(
-                f"当前尚未选择海克斯：建议首轮优先拿能直接定型流派的 S 级起手卡，或瞄准下方推荐的快乐整活套路。"
+                f"已主动锁定整活方向【{target_fb.title}】：打分与下轮愿望单已全面向该套路倾斜。"
+            )
+            playstyle_summary.append(target_fb.playstyle_tip)
+        elif not selected_augs:
+            playstyle_summary.append(
+                "当前按国服英雄胜率推荐（可点下方「快乐整活」按钮一键切到娱乐玩法）。"
             )
         else:
             picked_str = " + ".join(a.name for a in selected_augs)
@@ -637,15 +708,20 @@ class HextechAramEngine:
         }
 
         for aid, aug in self.repo.augments.items():
-            # 全局单卡参考
             base_rec = self.score_augment(champ.id, aid, [], enemies, list(owned_set))
             if base_rec:
                 top_by_rarity[aug.rarity.value].append(base_rec)
 
-            # 下一轮动态愿望单（剔除已选）
             if aid in selected_set:
                 continue
-            dyn_rec = self.score_augment(champ.id, aid, sel_ids, enemies, list(owned_set))
+            dyn_rec = self.score_augment(
+                champ.id,
+                aid,
+                sel_ids,
+                enemies,
+                list(owned_set),
+                target_fun_build_id=target_fun_build_id,
+            )
             if dyn_rec:
                 wishlist_by_rarity[aug.rarity.value].append(dyn_rec)
 
@@ -667,6 +743,7 @@ class HextechAramEngine:
             champion_icon_url=champ.icon_url,
             selected_augments=selected_augs,
             locked_archetype=locked_archetype,
+            target_fun_build_id=target_fun_build_id,
             playstyle_summary=playstyle_summary,
             next_items=next_items,
             core_builds=formatted_core_builds,

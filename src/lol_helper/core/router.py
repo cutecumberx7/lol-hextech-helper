@@ -76,6 +76,7 @@ class ModeRouter:
             )
             if is_same_match:
                 snap.selected_augment_ids = list(self.last_snapshot.selected_augment_ids)
+                snap.target_fun_build_id = self.last_snapshot.target_fun_build_id
             self.last_snapshot = snap
             self._log_state_change(snap)
             return snap
@@ -128,6 +129,7 @@ class ModeRouter:
         )
         if champ_id and champ_id == self.last_snapshot.champion_id:
             snap.selected_augment_ids = list(self.last_snapshot.selected_augment_ids)
+            snap.target_fun_build_id = self.last_snapshot.target_fun_build_id
         self.last_snapshot = snap
         self._log_state_change(snap)
         return snap

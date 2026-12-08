@@ -64,10 +64,11 @@ class HextechAramPlugin(ModePlugin):
             self.last_offer = None
         self.active_champion_id = snapshot.champion_id
 
-        # 关键性能优化：只有英雄 / 已选海克斯 / 敌方阵容 / 已买装备 / 备选池变化时才重算！
+        # 关键性能优化：只有英雄 / 已选海克斯 / 目标娱乐流派 / 敌方阵容 / 已买装备 / 备选池变化时才重算！
         sig = (
             snapshot.champion_id,
             tuple(snapshot.selected_augment_ids),
+            snapshot.target_fun_build_id,
             tuple(snapshot.enemy_champion_ids),
             tuple(snapshot.owned_item_ids),
             tuple(snapshot.bench_champion_ids),
@@ -79,6 +80,7 @@ class HextechAramPlugin(ModePlugin):
                 enemy_champion_ids=snapshot.enemy_champion_ids,
                 owned_item_ids=snapshot.owned_item_ids,
                 bench_champion_ids=snapshot.bench_champion_ids,
+                target_fun_build_id=snapshot.target_fun_build_id,
             )
             self._cached_sig = sig
             self._cached_plan_dump = plan.model_dump()

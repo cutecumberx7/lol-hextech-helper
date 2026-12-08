@@ -38,6 +38,7 @@ class PlanRequest(BaseModel):
     enemy_champion_ids: list[str] = Field(default_factory=list)
     owned_item_ids: list[str] = Field(default_factory=list)
     bench_champion_ids: list[str] = Field(default_factory=list)
+    target_fun_build_id: str | None = None
 
 
 class OfferRequest(BaseModel):
@@ -47,6 +48,7 @@ class OfferRequest(BaseModel):
     selected_augment_ids: list[str] = Field(default_factory=list)
     enemy_champion_ids: list[str] = Field(default_factory=list)
     owned_item_ids: list[str] = Field(default_factory=list)
+    target_fun_build_id: str | None = None
 
 
 class RandomOfferRequest(BaseModel):
@@ -57,6 +59,10 @@ class RandomOfferRequest(BaseModel):
 
 class SelectAugmentRequest(BaseModel):
     augment_id: str
+
+
+class SetFunBuildRequest(BaseModel):
+    fun_build_id: str | None = None
 
 
 class RoiBoxPayload(BaseModel):
@@ -216,6 +222,7 @@ def create_app(config: AppConfig | None = None) -> FastAPI:
             enemy_champion_ids=req.enemy_champion_ids,
             owned_item_ids=req.owned_item_ids,
             bench_champion_ids=req.bench_champion_ids,
+            target_fun_build_id=req.target_fun_build_id,
         )
         return plan.model_dump()
 
@@ -255,6 +262,7 @@ def create_app(config: AppConfig | None = None) -> FastAPI:
             enemy_champion_ids=req.enemy_champion_ids,
             owned_item_ids=req.owned_item_ids,
             slot_indices=slot_indices,
+            target_fun_build_id=req.target_fun_build_id,
         )
         hextech_plugin.set_last_offer(evaluation)
         return evaluation.model_dump()
@@ -319,6 +327,7 @@ def create_app(config: AppConfig | None = None) -> FastAPI:
             enemy_champion_ids=router.last_snapshot.enemy_champion_ids,
             owned_item_ids=router.last_snapshot.owned_item_ids,
             slot_indices=detected.slot_indices,
+            target_fun_build_id=router.last_snapshot.target_fun_build_id,
         )
         hextech_plugin.set_last_offer(evaluation)
         return {
@@ -359,6 +368,11 @@ def create_app(config: AppConfig | None = None) -> FastAPI:
         if aid not in router.last_snapshot.selected_augment_ids:
             router.last_snapshot.selected_augment_ids.append(aid)
         hextech_plugin.set_last_offer(None)
+        return router.dispatch(router.last_snapshot)
+
+    @app.post("/api/live/set-fun-build")
+    def set_fun_build(req: SetFunBuildRequest) -> dict[str, Any]:
+        router.last_snapshot.target_fun_build_id = req.fun_build_id or None
         return router.dispatch(router.last_snapshot)
 
     @app.get("/api/live")

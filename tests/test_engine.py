@@ -312,3 +312,30 @@ def test_plan_caching_and_screen_click_classification() -> None:
         slot_indices=det_partial.slot_indices,
     )
     assert [c.slot_index for c in ev_partial.candidates] == [0, 2]
+
+
+def test_hero_specific_fun_build_selection_and_boosting() -> None:
+    repo = _loaded_repo()
+    engine = HextechAramEngine(repo)
+
+    # 机器人(53)应优先匹配专属「纯AP核弹一钩秒杀流」，且不被错配软辅奶盾流
+    blitz_default = engine.build_next_plan("53")
+    fb_ids = [f.id for f in blitz_default.fun_builds]
+    assert "fun_blitz_ap_nuke" in fb_ids
+    assert fb_ids[0] == "fun_blitz_ap_nuke"
+    assert "fun_enchanter_ring_of_death" not in fb_ids
+
+    # 阿狸(103)不应被错配攻速特效加特林
+    ahri_plan = engine.build_next_plan("103")
+    assert "fun_onhit_fan" not in [f.id for f in ahri_plan.fun_builds]
+
+    # 锁定机器人「纯AP核弹一钩秒杀流」后，出装切为 AP 装，且珠光护手/咒语裂变权重明显抬升
+    blitz_ap = engine.build_next_plan("53", target_fun_build_id="fun_blitz_ap_nuke")
+    assert "纯AP核弹一钩秒杀流" in blitz_ap.locked_archetype
+    assert blitz_ap.next_items[0].item_id in {"3118", "4645", "3089", "3135"}
+
+    jg = next(a for a in repo.augments.values() if a.name == "珠光护手")
+    s_default = engine.score_augment("53", jg.id)
+    s_ap = engine.score_augment("53", jg.id, target_fun_build_id="fun_blitz_ap_nuke")
+    assert s_default is not None and s_ap is not None
+    assert s_ap.total_score > s_default.total_score

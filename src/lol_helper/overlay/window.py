@@ -175,7 +175,8 @@ def launch_overlay_gui(
             self.bridge.icon_ready.connect(self._on_icon_downloaded)
 
             self.collapsed = False
-            self.auto_scan_enabled = False
+            # 默认开启超轻量 40KB 自动识卡：只有识出当前 3 张卡，才能在玩家点击游戏内卡片时自动录入已选海克斯
+            self.auto_scan_enabled = True
             self.active_wish_rarity = "prismatic"
             self._drag_pos: QPoint | None = None
             self._resize_edge: str | None = None
@@ -216,14 +217,14 @@ def launch_overlay_gui(
             self.poll_timer.timeout.connect(self.request_live_poll)
             self.poll_timer.start(3500)
 
-            # 2.0 秒超轻量 40KB 门控检测（仅在开启「自动识卡」且处于局内时运行）
+            # 1.4 秒超轻量 40KB 门控检测（仅在开启「自动识卡」且处于局内时运行）
             self.auto_scan_timer = QTimer(self)
             self.auto_scan_timer.timeout.connect(self._tick_auto_scan)
-            self.auto_scan_timer.start(2000)
+            self.auto_scan_timer.start(1400)
 
-            # 60ms 选卡落点监听（平时完全关闭 0% CPU，仅在三选一评估面板展示这几秒启动！）
+            # 35ms 选卡落点监听（平时完全关闭 0% CPU，仅在三选一弹窗出现这几秒启动！）
             self.pick_watch_timer = QTimer(self)
-            self.pick_watch_timer.setInterval(60)
+            self.pick_watch_timer.setInterval(35)
             self.pick_watch_timer.timeout.connect(self._tick_pick_watch)
 
             self.request_live_poll()
@@ -353,8 +354,9 @@ def launch_overlay_gui(
             # 快捷工具条（自动识卡 + 网页端 + 透明度）
             tools = QHBoxLayout()
             tools.setSpacing(6)
-            self.auto_btn = QPushButton("自动识卡: 关")
-            self.auto_btn.setToolTip("开启后在局内弹出三选一时自动识别，无需手动按 Alt+F9")
+            self.auto_btn = QPushButton("自动识卡: 开")
+            self.auto_btn.setObjectName("primaryBtn")
+            self.auto_btn.setToolTip("默认开启：弹出三选一时自动后台识卡，并在游戏内点卡后自动录入已选海克斯")
             self.auto_btn.clicked.connect(self.toggle_auto_scan)
             web_btn = QPushButton("🌐 网页版")
             web_btn.clicked.connect(lambda: webbrowser.open(web_url))
@@ -391,6 +393,15 @@ def launch_overlay_gui(
             self.arch_lbl.setStyleSheet("color: #5ef3e6; font-size: 13px; font-weight: bold;")
             self.arch_lbl.setWordWrap(True)
             st_lay.addWidget(self.arch_lbl)
+
+            # 一键切换本局玩法流派（上分常规 / 各种英雄专属快乐整活套路）
+            style_hint = QLabel("切换本局玩法方向（选中整活套路后，出装与下轮追卡自动围绕它加权）：")
+            style_hint.setStyleSheet("color: #8ea0bd; font-size: 10.5px;")
+            st_lay.addWidget(style_hint)
+
+            self.style_row = QHBoxLayout()
+            self.style_row.setSpacing(5)
+            st_lay.addLayout(self.style_row)
 
             self.playstyle_lbl = QLabel("进入选人或海克斯大乱斗对局后，这里会清晰显示这把怎么玩。")
             self.playstyle_lbl.setStyleSheet("color: #dbeafe; font-size: 11.5px; line-height: 1.4;")
@@ -852,6 +863,7 @@ def launch_overlay_gui(
                         enemy_champion_ids=router.last_snapshot.enemy_champion_ids,
                         owned_item_ids=router.last_snapshot.owned_item_ids,
                         slot_indices=detected.slot_indices,
+                        target_fun_build_id=router.last_snapshot.target_fun_build_id,
                     )
                     hextech_plugin.set_last_offer(evaluation)
                     self.bridge.scan_finished.emit(
@@ -879,12 +891,16 @@ def launch_overlay_gui(
             ev = result.get("evaluation")
             if not ev:
                 return
-            if not self.isVisible():
-                self.show()
-            if self.collapsed:
-                self.toggle_collapse()
+            is_manual = bool(result.get("manual", True))
+            # 只有手动按 Alt+F9 时才强制展开；后台自动识卡在用户主动收起时保持静默不打扰，
+            # 同时依然激活 _render_offer 和 pick_watch_timer 以便自动识别玩家点了哪张卡！
+            if is_manual:
+                if not self.isVisible():
+                    self.show()
+                if self.collapsed:
+                    self.toggle_collapse()
             ms = result.get("elapsed_ms", 0)
-            self._set_status_hint(f"✅ 极速识别成功（耗时 {ms}ms）· 按左/中/右原序展示")
+            self._set_status_hint(f"✅ 识别成功（{ms}ms）· 在游戏里直接点卡即可自动录入")
             self._render_offer(ev)
 
         def _tick_pick_watch(self) -> None:
@@ -898,9 +914,10 @@ def launch_overlay_gui(
             if state is None:
                 return
             px, py, sw, sh, down = state
-            just_clicked = down and not self._was_lbutton_down
+            just_pressed = down and not self._was_lbutton_down
+            just_released = (not down) and self._was_lbutton_down
             self._was_lbutton_down = down
-            if not just_clicked:
+            if not (just_pressed or just_released):
                 return
 
             # DPI 安全：使用 Qt 逻辑坐标 QCursor.pos() 对照 frameGeometry() 排除点在悬浮窗内的点击
@@ -939,10 +956,12 @@ def launch_overlay_gui(
 
                 def _verify_disappeared() -> None:
                     try:
-                        time.sleep(0.38)
-                        # 只有确认游戏内三选一弹窗确实消失，才认定玩家真正选中了该卡！
-                        if not vision_pipeline.is_gate_open_on_screen():
-                            self.bridge.auto_picked.emit(aid, slot_idx)
+                        # 连续 6 次（共 1.8 秒）监测弹窗淡出完成，彻底修复单次 0.38s 校验容易漏判的问题！
+                        for _ in range(6):
+                            time.sleep(0.30)
+                            if not vision_pipeline.is_gate_open_on_screen():
+                                self.bridge.auto_picked.emit(aid, slot_idx)
+                                return
                     except Exception:
                         pass
                     finally:
@@ -983,6 +1002,26 @@ def launch_overlay_gui(
             router.last_snapshot.selected_augment_ids = [
                 x for x in router.last_snapshot.selected_augment_ids if x != str(augment_id)
             ]
+            payload = router.dispatch(router.last_snapshot)
+            self._on_live_payload(payload)
+
+        def set_target_fun_build(self, fun_build_id: str | None) -> None:
+            router.last_snapshot.target_fun_build_id = fun_build_id
+            # 若当前正开着三选一面板，按新选定的娱乐流派立刻重算三卡得分！
+            if self._active_offer_cards and router.last_snapshot.champion_id:
+                ev = hextech_plugin.engine.evaluate_offer(
+                    champion_id=router.last_snapshot.champion_id,
+                    candidate_ids=[str(c["augment_id"]) for c in self._active_offer_cards],
+                    selected_augment_ids=router.last_snapshot.selected_augment_ids,
+                    enemy_champion_ids=router.last_snapshot.enemy_champion_ids,
+                    owned_item_ids=router.last_snapshot.owned_item_ids,
+                    slot_indices=[int(c.get("slot_index", i)) for i, c in enumerate(self._active_offer_cards)],
+                    target_fun_build_id=fun_build_id,
+                )
+                hextech_plugin.set_last_offer(ev)
+                self._last_rendered_offer_sig = ""
+                self._render_offer(ev.model_dump())
+
             payload = router.dispatch(router.last_snapshot)
             self._on_live_payload(payload)
 
@@ -1189,6 +1228,27 @@ def launch_overlay_gui(
                 self.champ_icon_lbl.setPixmap(cpm)
 
             self.arch_lbl.setText(f"⚡ 当前流派：{plan.get('locked_archetype', '常规强势流')}")
+
+            # 渲染本局可选玩法流派按钮（默认上分常规 + 最多 2 个该英雄最契合的快乐整活流派）
+            self._clear_layout(self.style_row)
+            active_fb_id = plan.get("target_fun_build_id")
+            default_btn = QPushButton("🏆 上分最优")
+            if not active_fb_id:
+                default_btn.setObjectName("primaryBtn")
+            default_btn.clicked.connect(lambda: self.set_target_fun_build(None))
+            self.style_row.addWidget(default_btn)
+
+            for fb in (plan.get("fun_builds") or [])[:2]:
+                fb_id = str(fb["id"])
+                short_title = str(fb["title"]).split("·")[0][:8]
+                btn = QPushButton(f"🎉 {short_title}")
+                btn.setToolTip(f"{fb['title']}：{fb.get('subtitle', '')}\n点击锁定为本局目标流派")
+                if active_fb_id == fb_id:
+                    btn.setObjectName("primaryBtn")
+                btn.clicked.connect(lambda _=False, fid=fb_id: self.set_target_fun_build(fid))
+                self.style_row.addWidget(btn)
+            self.style_row.addStretch()
+
             summary_lines = plan.get("playstyle_summary") or []
             self.playstyle_lbl.setText("\n".join(f"• {s}" for s in summary_lines[:2]))
 

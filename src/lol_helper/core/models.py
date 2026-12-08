@@ -119,6 +119,7 @@ class LiveGameSnapshot(BaseModel):
     enemy_champion_ids: list[str] = Field(default_factory=list)
     owned_item_ids: list[str] = Field(default_factory=list)
     selected_augment_ids: list[str] = Field(default_factory=list)
+    target_fun_build_id: str | None = None
     level: int = 3
     game_time: float = 0.0
     source: str = "idle"
@@ -206,6 +207,7 @@ class NextBuildPlan(BaseModel):
     champion_icon_url: str = ""
     selected_augments: list[AugmentInfo] = Field(default_factory=list)
     locked_archetype: str = "常规强势流"
+    target_fun_build_id: str | None = None
     playstyle_summary: list[str] = Field(default_factory=list)
     next_items: list[ItemAdvice] = Field(default_factory=list)
     core_builds: list[dict[str, Any]] = Field(default_factory=list)
