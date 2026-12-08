@@ -5,6 +5,7 @@ import logging
 import re
 import subprocess
 import sys
+import time
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
@@ -149,9 +150,29 @@ def discover_lockfile(config: AppConfig) -> Path | None:
     return None
 
 
+_LAST_PS_PROBE_TS: float = 0.0
+
+
+def _is_league_ux_running() -> bool:
+    """用 psutil 轻量判断 LeagueClientUx.exe 是否存在（避免未开游戏时白调 PowerShell）。"""
+    try:
+        import psutil  # type: ignore[import-untyped]
+
+        for proc in psutil.process_iter(["name"]):
+            name = (proc.info.get("name") or "").lower()
+            if name in {"leagueclientux.exe", "leagueclientux"}:
+                return True
+        return False
+    except Exception:
+        # psutil 未安装时允许继续走兜底
+        return True
+
+
 def discover_from_process_cmdline() -> LcuCredentials | None:
     """备用方案：从 LeagueClientUx.exe 命令行参数提取 --app-port 与 --remoting-auth-token。"""
-    # 1. 先试 psutil
+    global _LAST_PS_PROBE_TS
+
+    # 1. 先试 psutil（纯内存 API，绝不弹任何窗口）
     try:
         import psutil  # type: ignore[import-untyped]
 
@@ -170,17 +191,33 @@ def discover_from_process_cmdline() -> LcuCredentials | None:
     except Exception:
         pass
 
-    # 2. Windows 上再试 PowerShell Get-CimInstance（兼容某些 psutil 读取不到的场景）
-    if sys.platform == "win32":
+    # 2. Windows 兜底：仅在 LeagueClientUx.exe 确实存在且距离上次超过 8 秒时，静默无窗口调用 PowerShell
+    if sys.platform == "win32" and _is_league_ux_running():
+        now = time.monotonic()
+        if now - _LAST_PS_PROBE_TS < 8.0:
+            return None
+        _LAST_PS_PROBE_TS = now
         try:
             cmd = [
                 "powershell",
                 "-NoProfile",
+                "-WindowStyle",
+                "Hidden",
                 "-Command",
                 "(Get-CimInstance Win32_Process -Filter \"name='LeagueClientUx.exe'\").CommandLine",
             ]
+            startupinfo = subprocess.STARTUPINFO()  # type: ignore[attr-defined]
+            startupinfo.dwFlags |= subprocess.STARTF_USESHOWWINDOW  # type: ignore[attr-defined]
+            startupinfo.wShowWindow = 0
+            creationflags = getattr(subprocess, "CREATE_NO_WINDOW", 0x08000000)
             out = subprocess.check_output(
-                cmd, text=True, stderr=subprocess.DEVNULL, timeout=3.0
+                cmd,
+                text=True,
+                stderr=subprocess.DEVNULL,
+                stdin=subprocess.DEVNULL,
+                timeout=3.0,
+                startupinfo=startupinfo,
+                creationflags=creationflags,
             )
             pm = APP_PORT_RE.search(out)
             tm = AUTH_TOKEN_RE.search(out)
